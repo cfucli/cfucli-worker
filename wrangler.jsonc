@@ -1,0 +1,37 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cfucli-relay",
+  "main": "src/index.js",
+  "compatibility_date": "2026-09-01",
+
+  // Required for the WebSocket hibernation API used by RelayDO.
+  "compatibility_flags": ["nodejs_compat"],
+
+  "observability": { "enabled": true },
+
+  "durable_objects": {
+    "bindings": [
+      { "name": "RELAY", "class_name": "RelayDO" },
+      { "name": "REGISTRY", "class_name": "RegistryDO" }
+    ]
+  },
+
+  // new_sqlite_classes, NOT new_classes. The key-value Durable Object backend is a paid-plan
+  // feature; the free plan has only ever offered the SQLite-backed one. Using new_classes here
+  // is the single most common reason a first deploy of this shape fails on a free account.
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["RelayDO", "RegistryDO"]
+    }
+  ],
+
+  // Public, non-secret configuration. Secrets go in with `wrangler secret put`, never here.
+  // Session expiry is deliberately absent: the client already enforces it (fifteen minutes idle,
+  // four hours absolute) and a second timeout here that disagreed with it would only produce
+  // disconnections nobody could explain.
+  "vars": {
+    "GOOGLE_CLIENT_ID": "",
+    "DAILY_SESSION_CAP": "200"
+  }
+}
