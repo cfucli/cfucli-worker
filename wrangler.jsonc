@@ -1,37 +1,37 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "cfucli-relay",
-  "main": "src/index.js",
+  "main": "src/index.ts",
   "compatibility_date": "2026-09-01",
 
-  // Required for the WebSocket hibernation API used by RelayDO.
-  "compatibility_flags": ["nodejs_compat"],
-
-  "observability": { "enabled": true },
+  // Off on purpose: the Worker keeps no record of who connected or what crossed it, and
+  // Cloudflare's own request logs would be exactly such a record.
+  "observability": { "enabled": false },
 
   "durable_objects": {
     "bindings": [
-      { "name": "RELAY", "class_name": "RelayDO" },
-      { "name": "REGISTRY", "class_name": "RegistryDO" }
+      { "name": "SESSION", "class_name": "SessionDO" },
+      { "name": "DIRECTORY", "class_name": "DirectoryDO" }
     ]
   },
 
   // new_sqlite_classes, NOT new_classes. The key-value Durable Object backend is a paid-plan
   // feature; the free plan has only ever offered the SQLite-backed one. Using new_classes here
   // is the single most common reason a first deploy of this shape fails on a free account.
+  // Never deployed before, so this list was rewritten freely; after the first deploy, only append.
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["RelayDO", "RegistryDO"]
+      "new_sqlite_classes": ["SessionDO", "DirectoryDO"]
     }
   ],
 
   // Public, non-secret configuration. Secrets go in with `wrangler secret put`, never here.
   // Session expiry is deliberately absent: the client already enforces it (fifteen minutes idle,
   // four hours absolute) and a second timeout here that disagreed with it would only produce
-  // disconnections nobody could explain.
+  // disconnections nobody could explain. The server only cleans up ten minutes after the last
+  // socket has gone.
   "vars": {
-    "GOOGLE_CLIENT_ID": "",
-    "DAILY_SESSION_CAP": "200"
+    "GOOGLE_CLIENT_ID": "217183363642-i1s2ndblvejbcf2pkk5kbvqu5r4f0s6d.apps.googleusercontent.com"
   }
 }
