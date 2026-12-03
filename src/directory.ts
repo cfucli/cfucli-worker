@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { json, type Env } from "./util";
 import { authRoute } from "./auth";
+import { driveRoute } from "./drive";
 
 /**
  * Who is who, and who may ask whom. One instance, named "singleton". The contract is
@@ -44,6 +45,13 @@ export class DirectoryDO extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, from_machine TEXT NOT NULL, from_user TEXT NOT NULL,
         to_user TEXT NOT NULL, rang TEXT NOT NULL, created INTEGER NOT NULL);
     `);
+    for (const col of ["kind TEXT", "pubkey TEXT"]) {
+      try {
+        this.sql.exec(`ALTER TABLE auth ADD COLUMN ${col}`);
+      } catch {
+        // already there
+      }
+    }
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
@@ -54,6 +62,7 @@ export class DirectoryDO extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
     if (path === "/v1/me") return this.accept(request);
+    if (path.startsWith("/v1/drive/")) return driveRoute(this, request, path);
     return authRoute(this, request, path);
   }
 

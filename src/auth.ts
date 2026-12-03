@@ -1,5 +1,6 @@
 import { json } from "./util";
 import { type DirectoryDO, randomId, sha256 } from "./directory";
+import { DRIVE_SCOPE, devRefreshToken, driveConsent, driveResult } from "./drive";
 
 /**
  * Sign-in with Google, for a terminal program. The client starts it, the person finishes it in a
@@ -43,6 +44,14 @@ async function start(d: DirectoryDO, request: Request): Promise<Response> {
 function go(d: DirectoryDO, url: URL): Response {
   const p = d.one("SELECT * FROM auth WHERE nonce = ? AND state = 'pending'", url.searchParams.get("n") ?? "");
   if (!p) return page("This sign-in link has expired", "<p>Start again from cfucli: <code>cfucli login</code></p>", 410);
+  if (p.kind === "drive") {
+    const dq = driveConsent(p, d.vars.GOOGLE_CLIENT_ID ?? "", url.origin);
+    return page("Connect Google Drive to cfucli",
+      `<p>This lets cfucli on the computer named <b>${esc(p.machine as string)}</b> send large files through your Google Drive.</p>
+       <p>cfucli can see only the files it creates itself. Each one is encrypted before it is uploaded and deleted once the other computer has it.</p>
+       <p>Only continue if you started this yourself, on your own computer, just now.</p>
+       <p><a class="btn" href="https://accounts.google.com/o/oauth2/v2/auth?${dq}">Continue with Google</a></p>`);
+  }
   const q = new URLSearchParams({
     client_id: d.vars.GOOGLE_CLIENT_ID ?? "",
     redirect_uri: `${url.origin}/v1/auth/callback`,
@@ -76,7 +85,13 @@ async function callback(d: DirectoryDO, url: URL): Promise<Response> {
       redirect_uri: `${url.origin}/v1/auth/callback`,
     }),
   });
-  const tok = (await r.json().catch(() => ({}))) as { id_token?: string; error?: string };
+  const tok = (await r.json().catch(() => ({}))) as { id_token?: string; error?: string; refresh_token?: string; scope?: string };
+  if (p.kind === "drive") {
+    if (!r.ok || !tok.refresh_token) return refuse(d, p.nonce as string, tok.error ?? "Google returned no Drive access");
+    if (!(tok.scope ?? "").split(" ").includes(DRIVE_SCOPE)) return refuse(d, p.nonce as string, "Drive access was not granted (the box was left unticked)");
+    d.sql.exec("UPDATE auth SET state = 'done', result = ? WHERE nonce = ?", await driveResult(p, tok.refresh_token, DRIVE_SCOPE), p.nonce);
+    return page("Google Drive connected", `<p>cfucli on <b>${esc(p.machine as string)}</b> can now send large files through your Drive.</p><p>You can close this tab.</p>`);
+  }
   // Read without a signature check: this token came straight from Google's token endpoint on our own
   // TLS connection, in answer to a request carrying our client secret. A token handed to us by a
   // caller would need checking against Google's keys first; never reuse this for one.
@@ -91,6 +106,10 @@ async function callback(d: DirectoryDO, url: URL): Promise<Response> {
 async function dev(d: DirectoryDO, url: URL): Promise<Response> {
   if (d.vars.DEV_AUTH !== "1") return json({ error: "not found" }, 404);
   const p = d.one("SELECT * FROM auth WHERE nonce = ? AND state = 'pending'", url.searchParams.get("n") ?? "");
+  if (p?.kind === "drive") {
+    d.sql.exec("UPDATE auth SET state = 'done', result = ? WHERE nonce = ?", await driveResult(p, devRefreshToken(), DRIVE_SCOPE), p.nonce);
+    return json({ ok: true });
+  }
   const email = (url.searchParams.get("email") ?? "").toLowerCase();
   if (!p || !email) return json({ error: "no pending sign-in, or no email" }, 400);
   return json(await finish(d, p, `dev:${email}`, email));

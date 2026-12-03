@@ -43,7 +43,7 @@ export default {
     }
 
     // ---- sign-in, groups, presence: one directory for everyone ---------------------------
-    if (path === "/v1/me" || path.startsWith("/v1/auth/")) {
+    if (path === "/v1/me" || path.startsWith("/v1/auth/") || path.startsWith("/v1/drive/")) {
       return env.DIRECTORY.get(env.DIRECTORY.idFromName("singleton")).fetch(request);
     }
 
