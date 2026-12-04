@@ -71,6 +71,13 @@ async function relay(request: Request, env: Env, url: URL): Promise<Response> {
   if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return json({ error: "expected a websocket upgrade" }, 426);
   const t = url.searchParams.get("t") ?? "";
   if (!/^[0-9a-f]{16,128}$/.test(t)) return json({ error: "missing or bad relay token (?t=<hex>)" }, 400);
+  // Someone's own copy of this Worker (cfucli relay own): their RELAY_KEY secret admits their machines, unmetered,
+  // since the quota there is their own Cloudflare plan's.
+  const key = url.searchParams.get("key");
+  if (env.RELAY_KEY && key) {
+    if (key !== env.RELAY_KEY) return json({ error: "wrong relay key" }, 403);
+    return env.RELAY.get(env.RELAY.idFromName(t)).fetch(new Request(request.url, { headers: request.headers }));
+  }
   const admit = await directory(env).fetch("https://directory/internal/relay/admit", { headers: { authorization: request.headers.get("authorization") ?? "" } });
   if (!admit.ok) return new Response(admit.body, { status: admit.status, headers: { "content-type": "application/json; charset=utf-8", ...CORS } });
   const { userId } = (await admit.json()) as { userId: string };

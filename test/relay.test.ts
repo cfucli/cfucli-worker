@@ -79,7 +79,7 @@ test("pairs two sides, relays both ways, meters each sender, then refuses once t
 
   const r = await fetch(`${BASE}/v1/relay?t=${hex(16)}`, { headers: { upgrade: "websocket", authorization: `Bearer ${a}` } });
   expect(r.status).toBe(429);
-  expect(((await r.json()) as any).error).toContain("run your own relay");
+  expect(((await r.json()) as any).error).toContain("used up");
 });
 
 test("a bad handshake and a third socket are turned away", async () => {
@@ -88,4 +88,24 @@ test("a bad handshake and a third socket are turned away", async () => {
   const x = await open(a, t);
   x.ws.send(new TextEncoder().encode("hello\n"));
   expect((await x.closed).code).toBe(1002);
+});
+
+test("an own relay's key admits without sign-in and is not metered; a wrong key is refused", async () => {
+  const key = process.env.OWN_KEY ?? "own-relay-test-key-0123";
+  const wrong = await fetch(`${BASE}/v1/relay?key=nope&t=${hex(16)}`, { headers: { upgrade: "websocket" } });
+  expect(wrong.status).toBe(403);
+  const t = hex(32);
+  const ends = await Promise.all([0, 1].map(() => new Promise<{ ws: WebSocket; got: Uint8Array[] }>((resolve, reject) => {
+    const ws = new WebSocket(`${WS}/v1/relay?key=${key}&t=${t}`);
+    ws.binaryType = "arraybuffer";
+    const got: Uint8Array[] = [];
+    ws.onmessage = (e) => got.push(new Uint8Array(e.data as ArrayBuffer));
+    ws.onopen = () => resolve({ ws, got });
+    ws.onerror = () => reject(new Error("refused"));
+  })));
+  for (const e of ends) e.ws.send(new TextEncoder().encode(`please relay ${t} for side ${hex(8)}\n`));
+  await until(() => ends.every((e) => text(e.got) === "ok\n"));
+  ends[0].ws.send(new TextEncoder().encode("mine"));
+  await until(() => text(ends[1].got.slice(1)) === "mine");
+  for (const e of ends) e.ws.close();
 });

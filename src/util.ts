@@ -7,6 +7,7 @@ export interface Env {
   DEV_AUTH?: string;
   // Relay quotas (prp/000M02-relay-quota-design.md); all optional, free-plan defaults in quota.ts.
   RELAY_ENABLED?: string;
+  RELAY_KEY?: string; // a secret, set only on someone's own copy (cfucli relay own)
   RELAY_DAILY_UNITS?: string;
   RELAY_MONTHLY_BYTES?: string;
   RELAY_FLOOR_BYTES?: string;

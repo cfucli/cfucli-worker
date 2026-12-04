@@ -98,10 +98,10 @@ export function usage(d: DirectoryDO, userId: string, now = Date.now()): Usage {
   const resetDay = resetAt.slice(0, 10);
   const busy = dayUsedUnits >= BUSY_AT * s.dailyUnits;
   let refused: string | null = null;
-  if (!s.enabled) refused = "the cfucli relay is switched off for now; direct and hole-punched connections still work";
-  else if (usedBytes >= quotaBytes) refused = `your relay quota for ${month} is used up (${fmt(usedBytes)} of ${fmt(quotaBytes)}); it resets on ${resetDay}. Direct and hole-punched connections still work, and you can run your own relay: cfucli relay own --help`;
-  else if (dayUsedUnits >= s.dailyUnits) refused = "the cfucli relay has used all of today's capacity; it frees at 00:00 UTC. Direct and hole-punched connections still work";
-  else if (busy && todayUnits >= s.dailyUnits / relayersToday) refused = "the cfucli relay is busy today and you have used more than your share of it today; it frees at 00:00 UTC. Direct and hole-punched connections still work";
+  if (!s.enabled) refused = "the cfucli relay is switched off for now";
+  else if (usedBytes >= quotaBytes) refused = `your relay quota for ${month} is used up (${fmt(usedBytes)} of ${fmt(quotaBytes)}; it resets on ${resetDay})`;
+  else if (dayUsedUnits >= s.dailyUnits) refused = "the cfucli relay has used all of today's capacity (it frees at 00:00 UTC)";
+  else if (busy && todayUnits >= s.dailyUnits / relayersToday) refused = "the cfucli relay is busy today and you have used more than your share of today (it frees at 00:00 UTC)";
   return { month, usedBytes, quotaBytes, leftBytes: Math.max(0, quotaBytes - usedBytes), resetAt, todayUnits, dailyUnits: s.dailyUnits, dayUsedUnits, busy, refused };
 }
 
@@ -142,5 +142,6 @@ function setState(d: DirectoryDO, key: string, value: string): void {
 
 export function fmt(b: number): string {
   if (b >= GiB) return `${(b / GiB).toFixed(1)} GiB`;
+  if (b < 1024 * 1024) return `${Math.round(b / 1024)} KiB`;
   return `${Math.round(b / 1024 / 1024)} MiB`;
 }

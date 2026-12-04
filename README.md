@@ -99,6 +99,9 @@ GET  /v1/auth/go?n=              the page before Google
 GET  /v1/auth/callback           where Google returns
 POST /v1/auth/poll               {nonce, secret} -> 202 pending | 200 {token, ...} once
 GET  /v1/auth/dev?n=&email=      local testing only, when started with --var DEV_AUTH:1
+WS   /v1/relay?t=<token hex>     Authorization: Bearer <token>; the transit relay, metered per person
+WS   /v1/relay?key=&t=           an own copy only (RELAY_KEY secret set): admitted by the key, unmetered
+GET  /v1/relay/usage             Authorization: Bearer <token>; this month's relay use and quota
 ```
 
 ## Three things that will bite you
@@ -120,3 +123,15 @@ Shared by everyone using the same deployment; they reset daily at 00:00 UTC:
 - SQLite-backed Durable Objects only
 
 They fail cleanly when exhausted and reset. There is no usage-based billing to spike.
+
+## The relay and its quotas
+
+`/v1/relay` is a transit relay for warren's relay-v2 "websocket" hints: each side's first binary message is `please relay <token hex> for side <side hex>\n`, both get `ok\n` once two different sides are there, then binary messages pass unchanged. It is used only when no direct or hole-punched path works.
+
+Signed-in people only: the directory admits a socket before the upgrade, so a refusal is a plain HTTP error with a readable reason (401 not signed in, 429 over quota). Each side is metered to its own person for what it sends, in bytes and in Cloudflare request units (an incoming message is 1/20 of a request; forwarding is free; so warren sends 1 MiB messages). The count reaches the directory every 64 MiB and at close; over quota mid-transfer, both sockets close with code 4003.
+
+The month quota is the month budget divided by the people active this month (or last month's count, whichever is larger), held between a floor and a ceiling, and recomputed by a daily Cron Trigger. When a day gets busy (80% of the day's units), only the people above their fair share of that day are asked to wait for 00:00 UTC; everyone else carries on. Signaling (sessions, the directory, sign-in) is never metered.
+
+All of it is configurable with vars, no code change: `RELAY_DAILY_UNITS` (60000: the free plan's 100,000 daily requests less room for signaling), `RELAY_MONTHLY_BYTES`, `RELAY_FLOOR_BYTES` (2 GiB), `RELAY_CEILING_BYTES` (200 GiB), `RELAY_ENABLED` (0 switches the relay off). A personal quota goes in the `relay_override` table. The numbers and their sources: prp 000M02 in the cfucli workspace.
+
+Someone who relays a lot runs their own copy: set the `RELAY_KEY` secret, deploy, and give cfucli `cfucli relay own "https://<their worker>/?key=<key>"`. A socket with the right key is admitted without sign-in and not metered: the quota there is their own plan's. The step-by-step guide is `docs/own-relay.md` in the cfucli repository.

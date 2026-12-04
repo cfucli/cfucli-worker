@@ -90,6 +90,7 @@ export class RelayDO extends DurableObject<Env> {
 
   private async flush(ws: WebSocket, att: Att): Promise<void> {
     if (att.bytes === 0 && att.msgs === 0) return;
+    if (!att.userId) return; // admitted by an own relay's key: nobody's quota here
     const body = { userId: att.userId, bytes: att.bytes, units: att.msgs / 20 };
     att.bytes = 0;
     att.msgs = 0;
