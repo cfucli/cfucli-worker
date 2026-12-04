@@ -45,6 +45,8 @@ export class DirectoryDO extends DurableObject<Env> {
         machine TEXT NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL, result TEXT);
       CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, from_machine TEXT NOT NULL, from_user TEXT NOT NULL,
         to_user TEXT NOT NULL, rang TEXT NOT NULL, created INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS replies (request_id TEXT PRIMARY KEY, to_machine TEXT NOT NULL, body TEXT NOT NULL,
+        created INTEGER NOT NULL);
     `);
     for (const col of ["kind TEXT", "pubkey TEXT"]) {
       try {
@@ -209,6 +211,11 @@ export class DirectoryDO extends DurableObject<Env> {
         };
       case "answer":
         return this.answer(me, a);
+      case "reply": {
+        this.expireRequests();
+        const r = this.one("SELECT body FROM replies WHERE request_id = ? AND to_machine = ?", String(a.requestId ?? ""), me.machineId);
+        return { reply: r ? JSON.parse(r.body as string) : null };
+      }
       case "signOut":
         this.dropMachine(me.machineId);
         return { signedOut: true };
@@ -298,6 +305,9 @@ export class DirectoryDO extends DurableObject<Env> {
       reply.password = text(a.password, "password", 128);
       if (a.relay) reply.relay = String(a.relay).slice(0, 256);
     }
+    // kept until it expires, so a requester whose socket dropped just then can still fetch it
+    this.sql.exec("INSERT OR REPLACE INTO replies (request_id, to_machine, body, created) VALUES (?, ?, ?, ?)",
+      req.id, req.from_machine, JSON.stringify(reply), Date.now());
     this.push(req.from_machine as string, reply);
     for (const m of rang) if (m !== me.machineId) {
       this.push(m, { ev: "requestClosed", requestId: req.id, reason: accepted ? "answered on another machine" : "declined on another machine" });
@@ -311,6 +321,7 @@ export class DirectoryDO extends DurableObject<Env> {
       for (const m of JSON.parse(r.rang as string)) this.push(m, { ev: "requestClosed", requestId: r.id, reason: "expired" });
     }
     this.sql.exec("DELETE FROM requests WHERE created < ?", cutoff);
+    this.sql.exec("DELETE FROM replies WHERE created < ?", cutoff);
   }
 
   push(machineId: string, msg: unknown) {
