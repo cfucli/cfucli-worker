@@ -19,6 +19,7 @@ import { CORS, json, type Env } from "./util";
 
 export { SessionDO } from "./session";
 export { DirectoryDO } from "./directory";
+export { RelayDO } from "./relay";
 
 // Today's ids are nine digits; the wider pattern also covers them and leaves room for longer ones.
 const SESSION_PATH = /^\/v1\/s\/([A-Za-z0-9_-]{6,64})$/;
@@ -42,11 +43,38 @@ export default {
       return env.SESSION.get(env.SESSION.idFromName(s[1])).fetch(request);
     }
 
-    // ---- sign-in, groups, presence: one directory for everyone ---------------------------
-    if (path === "/v1/me" || path.startsWith("/v1/auth/") || path.startsWith("/v1/drive/")) {
+    // ---- the transit relay: signed in only, metered per person (prp/000M02) ----------------
+    if (path === "/v1/relay") return relay(request, env, url);
+
+    // ---- sign-in, groups, presence, relay usage: one directory for everyone ---------------
+    if (path === "/v1/relay/usage" || path === "/v1/me" || path.startsWith("/v1/auth/") || path.startsWith("/v1/drive/")) {
       return env.DIRECTORY.get(env.DIRECTORY.idFromName("singleton")).fetch(request);
     }
 
     return json({ error: "not found" }, 404);
   },
+
+  // Daily: the month quota follows the number of people active this month.
+  async scheduled(_c: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(directory(env).fetch("https://directory/internal/relay/recompute", { method: "POST" }));
+  },
 } satisfies ExportedHandler<Env>;
+
+const directory = (env: Env) => env.DIRECTORY.get(env.DIRECTORY.idFromName("singleton"));
+
+/**
+ * `WS /v1/relay?t=<transit relay token hex>` with the machine's Bearer token. The directory admits
+ * (signed in, quota left, not over today's fair share) before the upgrade, so a refusal arrives as
+ * a plain HTTP error with a readable reason; then the token names the RelayDO that pairs the two sides.
+ */
+async function relay(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return json({ error: "expected a websocket upgrade" }, 426);
+  const t = url.searchParams.get("t") ?? "";
+  if (!/^[0-9a-f]{16,128}$/.test(t)) return json({ error: "missing or bad relay token (?t=<hex>)" }, 400);
+  const admit = await directory(env).fetch("https://directory/internal/relay/admit", { headers: { authorization: request.headers.get("authorization") ?? "" } });
+  if (!admit.ok) return new Response(admit.body, { status: admit.status, headers: { "content-type": "application/json; charset=utf-8", ...CORS } });
+  const { userId } = (await admit.json()) as { userId: string };
+  const headers = new Headers(request.headers);
+  headers.set("x-cfucli-user", userId);
+  return env.RELAY.get(env.RELAY.idFromName(t)).fetch(new Request(request.url, { headers }));
+}

@@ -1,9 +1,16 @@
 export interface Env {
   SESSION: DurableObjectNamespace;
   DIRECTORY: DurableObjectNamespace;
+  RELAY: DurableObjectNamespace;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
   DEV_AUTH?: string;
+  // Relay quotas (prp/000M02-relay-quota-design.md); all optional, free-plan defaults in quota.ts.
+  RELAY_ENABLED?: string;
+  RELAY_DAILY_UNITS?: string;
+  RELAY_MONTHLY_BYTES?: string;
+  RELAY_FLOOR_BYTES?: string;
+  RELAY_CEILING_BYTES?: string;
 }
 
 export const CORS = {

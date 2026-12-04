@@ -11,9 +11,13 @@
   "durable_objects": {
     "bindings": [
       { "name": "SESSION", "class_name": "SessionDO" },
-      { "name": "DIRECTORY", "class_name": "DirectoryDO" }
+      { "name": "DIRECTORY", "class_name": "DirectoryDO" },
+      { "name": "RELAY", "class_name": "RelayDO" }
     ]
   },
+
+  // Daily at 00:17 UTC: recompute the month relay quota from the number of active people (000M).
+  "triggers": { "crons": ["17 0 * * *"] },
 
   // new_sqlite_classes, NOT new_classes. The key-value Durable Object backend is a paid-plan
   // feature; the free plan has only ever offered the SQLite-backed one. Using new_classes here
@@ -22,7 +26,7 @@
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["SessionDO", "DirectoryDO"]
+      "new_sqlite_classes": ["SessionDO", "DirectoryDO", "RelayDO"]
     }
   ],
 
