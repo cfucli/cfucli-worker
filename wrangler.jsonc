@@ -22,11 +22,15 @@
   // new_sqlite_classes, NOT new_classes. The key-value Durable Object backend is a paid-plan
   // feature; the free plan has only ever offered the SQLite-backed one. Using new_classes here
   // is the single most common reason a first deploy of this shape fails on a free account.
-  // Never deployed before, so this list was rewritten freely; after the first deploy, only append.
+  // v1 was deployed on 2026-12-03, so it never changes again: every new class goes in a new tag.
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["SessionDO", "DirectoryDO", "RelayDO"]
+      "new_sqlite_classes": ["SessionDO", "DirectoryDO"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["RelayDO"]
     }
   ],
 
