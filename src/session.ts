@@ -40,6 +40,7 @@ export class SessionDO extends DurableObject<Env> {
   private mem = new Map<string, Entry[]>(); // stream -> entries not yet spilled, oldest first
   private spilled = new Map<string, number>(); // stream -> rows in the spill table
   private last = new Map<string, Id>(); // stream -> newest id handed out in this life
+  private acked = new Map<string, Id>(); // stream -> furthest a reader has asked to read from: it holds all up to there
   private meta = new Map<string, Record<string, string> | null>(); // persisted hashes, cached
   private beatMem = new Map<string, string>(); // key -> newest beat seen in this life
   private spillTimer: ReturnType<typeof setTimeout> | null = null;
@@ -72,12 +73,14 @@ export class SessionDO extends DurableObject<Env> {
   // ---- connection lifecycle -----------------------------------------------------------------
 
   async fetch(request: Request): Promise<Response> {
+    this.bill("fetch");
     const sid = new URL(request.url).pathname.split("/").pop() ?? "";
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment({ sid, waits: {}, beats: {} } satisfies Attachment);
     // Someone is here again, so the session is not abandoned.
+    this.bill("alarmop");
     await this.ctx.storage.deleteAlarm();
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -104,10 +107,14 @@ export class SessionDO extends DurableObject<Env> {
       if (!cur[BEAT] || Number(beat) > Number(cur[BEAT])) this.storeMeta(key, { ...cur, [BEAT]: beat });
     }
     const others = this.ctx.getWebSockets().filter((w) => w !== ws);
-    if (others.length === 0) await this.ctx.storage.setAlarm(Date.now() + EXPIRE_AFTER_MS);
+    if (others.length === 0) {
+      this.bill("alarmop");
+      await this.ctx.storage.setAlarm(Date.now() + EXPIRE_AFTER_MS);
+    }
   }
 
   async alarm(): Promise<void> {
+    this.bill("alarm");
     if (this.ctx.getWebSockets().length > 0) return;
     if (this.spillTimer) clearTimeout(this.spillTimer);
     this.spillTimer = null;
@@ -115,6 +122,7 @@ export class SessionDO extends DurableObject<Env> {
     this.mem.clear();
     this.spilled.clear();
     this.last.clear();
+    this.acked.clear();
     this.meta.clear();
     this.beatMem.clear();
     this.init(); // deleteAll drops the tables too
@@ -123,6 +131,7 @@ export class SessionDO extends DurableObject<Env> {
   // ---- messages -----------------------------------------------------------------------------
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    this.bill("msg");
     let req: any;
     try {
       if (typeof message !== "string") throw new Error("expected a text frame");
@@ -195,7 +204,7 @@ export class SessionDO extends DurableObject<Env> {
       if (excess > 0) {
         const fromSpill = Math.min(excess, this.spilled.get(stream) ?? 0);
         if (fromSpill > 0) {
-          this.sql.exec(
+          this.w(
             "DELETE FROM spill WHERE rowid IN (SELECT rowid FROM spill WHERE stream = ? ORDER BY ms, seq LIMIT ?)",
             stream,
             fromSpill
@@ -229,6 +238,10 @@ export class SessionDO extends DurableObject<Env> {
     parseId(from); // validate now rather than when a parked read is answered
     const count = Math.max(1, Number(req.count) || DEFAULT_COUNT);
     delete att.waits[stream]; // a new read on a stream replaces the parked one
+    const fromId = parseId(from);
+    const seen = this.acked.get(stream);
+    // only the follower (a waiting read) acknowledges; a sender checking its own append peeks with no wait
+    if (Number(req.blockMs) > 0 && (!seen || after(fromId, seen))) this.acked.set(stream, fromId);
 
     const records = this.collect(stream, parseId(from), count);
     if (records.length > 0 || !(Number(req.blockMs) > 0)) {
@@ -335,11 +348,16 @@ export class SessionDO extends DurableObject<Env> {
     let remaining = false;
     for (const [stream, arr] of this.mem) {
       let i = 0;
+      let written = 0;
+      const acked = this.acked.get(stream);
       while (i < arr.length && arr[i].at <= cutoff) {
         const e = arr[i++];
-        this.sql.exec("INSERT OR REPLACE INTO spill (stream, ms, seq, payload) VALUES (?, ?, ?, ?)", stream, e.ms, e.seq, e.payload);
+        // what the reader already holds is not worth a billed row write; it is only dropped
+        if (acked && !after(e, acked)) continue;
+        this.w("INSERT OR REPLACE INTO spill (stream, ms, seq, payload) VALUES (?, ?, ?, ?)", stream, e.ms, e.seq, e.payload);
+        written++;
       }
-      if (i > 0) this.setSpilled(stream, (this.spilled.get(stream) ?? 0) + i);
+      if (written > 0) this.setSpilled(stream, (this.spilled.get(stream) ?? 0) + written);
       if (i === arr.length) this.mem.delete(stream);
       else {
         this.mem.set(stream, arr.slice(i));
@@ -404,8 +422,20 @@ export class SessionDO extends DurableObject<Env> {
     return this.meta.get(key) ?? null;
   }
 
+  // A write, counted for the billing measurement (prp 000J) when DEV_AUTH is on.
+  private w(query: string, ...args: SqlStorageValue[]): void {
+    const c = this.sql.exec(query, ...args);
+    c.toArray();
+    this.bill("rows", c.rowsWritten);
+  }
+
+  // One log line per billable event, local dev only: counted from the wrangler log.
+  private bill(kind: string, n = 1): void {
+    if (this.env.DEV_AUTH && n > 0) console.log(`bill ${kind} ${n}`);
+  }
+
   private storeMeta(key: string, fields: Record<string, string>): void {
-    this.sql.exec("INSERT OR REPLACE INTO meta (key, fields) VALUES (?, ?)", key, JSON.stringify(fields));
+    this.w("INSERT OR REPLACE INTO meta (key, fields) VALUES (?, ?)", key, JSON.stringify(fields));
     this.meta.set(key, fields);
   }
 
@@ -422,7 +452,7 @@ export class SessionDO extends DurableObject<Env> {
 
   private del(key: string): boolean {
     const existed = this.exists(key);
-    if (this.loadMeta(key) !== null) this.sql.exec("DELETE FROM meta WHERE key = ?", key);
+    if (this.loadMeta(key) !== null) this.w("DELETE FROM meta WHERE key = ?", key);
     this.meta.set(key, null);
     this.beatMem.delete(key);
     for (const ws of this.ctx.getWebSockets()) {
@@ -433,7 +463,8 @@ export class SessionDO extends DurableObject<Env> {
       }
     }
     this.mem.delete(key);
-    if ((this.spilled.get(key) ?? 0) > 0) this.sql.exec("DELETE FROM spill WHERE stream = ?", key);
+    this.acked.delete(key);
+    if ((this.spilled.get(key) ?? 0) > 0) this.w("DELETE FROM spill WHERE stream = ?", key);
     this.spilled.delete(key);
     return existed;
   }
