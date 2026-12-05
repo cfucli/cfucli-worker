@@ -13,7 +13,7 @@ import type { DirectoryDO } from "./directory";
  * quota is the month budget shared among the people active this month; and when a day runs short,
  * only those above their fair share of that day are turned away, never everyone.
  *
- * Signaling (sessions, the directory, sign-in) is never counted or refused here.
+ * Session traffic counts too (user, 2026-12-05). The directory and sign-in are never counted or refused.
  */
 
 const GiB = 1024 ** 3;
@@ -118,7 +118,7 @@ export function account(d: DirectoryDO, userId: string, bytes: number, units: nu
 export async function quotaRoute(d: DirectoryDO, request: Request, path: string): Promise<Response> {
   if (path === "/v1/relay/usage" || path === "/internal/relay/admit") {
     const m = await d.machineFor(request);
-    if (!m) return json({ error: "sign in to use the cfucli relay (cfucli login); direct and hole-punched connections work without it" }, 401);
+    if (!m) return json({ error: "the shared cfucli relay needs you to sign in: cfucli login" }, 401);
     const u = usage(d, m.user_id as string);
     if (path === "/v1/relay/usage") return json(u);
     if (u.refused) return json({ error: u.refused, ...u }, 429);

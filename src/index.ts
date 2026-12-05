@@ -40,7 +40,7 @@ export default {
       if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
         return json({ error: "expected a websocket upgrade" }, 426);
       }
-      return env.SESSION.get(env.SESSION.idFromName(s[1])).fetch(request);
+      return admitted(request, env, url, env.SESSION.get(env.SESSION.idFromName(s[1])));
     }
 
     // ---- the transit relay: signed in only, metered per person (prp/000M02) ----------------
@@ -71,17 +71,28 @@ async function relay(request: Request, env: Env, url: URL): Promise<Response> {
   if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") return json({ error: "expected a websocket upgrade" }, 426);
   const t = url.searchParams.get("t") ?? "";
   if (!/^[0-9a-f]{16,128}$/.test(t)) return json({ error: "missing or bad relay token (?t=<hex>)" }, 400);
-  // Someone's own copy of this Worker (cfucli relay own): their RELAY_KEY secret admits their machines, unmetered,
-  // since the quota there is their own Cloudflare plan's.
+  return admitted(request, env, url, env.RELAY.get(env.RELAY.idFromName(t)));
+}
+
+/**
+ * Everything that crosses the shared relay needs a signed-in machine (user, 2026-12-05: host and viewer
+ * both): the directory checks the Bearer token, the allowance and today's fair share before the upgrade,
+ * so a refusal is a plain HTTP error with a readable reason, and the object then meters that person.
+ * Someone's own copy of this Worker (cfucli relay own) admits its machines by its RELAY_KEY instead,
+ * unmetered, since the quota there is their own Cloudflare plan's. A user header a client sends itself
+ * is never trusted.
+ */
+async function admitted(request: Request, env: Env, url: URL, target: DurableObjectStub): Promise<Response> {
+  const headers = new Headers(request.headers);
+  headers.delete("x-cfucli-user");
   const key = url.searchParams.get("key");
   if (env.RELAY_KEY && key) {
     if (key !== env.RELAY_KEY) return json({ error: "wrong relay key" }, 403);
-    return env.RELAY.get(env.RELAY.idFromName(t)).fetch(new Request(request.url, { headers: request.headers }));
+    return target.fetch(new Request(request.url, { headers }));
   }
   const admit = await directory(env).fetch("https://directory/internal/relay/admit", { headers: { authorization: request.headers.get("authorization") ?? "" } });
   if (!admit.ok) return new Response(admit.body, { status: admit.status, headers: { "content-type": "application/json; charset=utf-8", ...CORS } });
   const { userId } = (await admit.json()) as { userId: string };
-  const headers = new Headers(request.headers);
   headers.set("x-cfucli-user", userId);
-  return env.RELAY.get(env.RELAY.idFromName(t)).fetch(new Request(request.url, { headers }));
+  return target.fetch(new Request(request.url, { headers }));
 }

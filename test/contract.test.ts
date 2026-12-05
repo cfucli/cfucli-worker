@@ -18,9 +18,10 @@ class Client {
   private next = 1;
   private pending = new Map<number, (m: any) => void>();
 
-  static async open(sid: string): Promise<Client> {
+  static async open(sid: string, token: string): Promise<Client> {
     const c = new Client();
-    c.ws = new WebSocket(`${WS_BASE}/v1/s/${sid}`);
+    // bun's WebSocket takes headers as a non-standard option
+    c.ws = new WebSocket(`${WS_BASE}/v1/s/${sid}`, { headers: { authorization: `Bearer ${token}` } } as any);
     c.ws.onmessage = (ev) => {
       const m = JSON.parse(String(ev.data));
       const resolve = c.pending.get(m.r);
@@ -82,10 +83,20 @@ const up = `ucli:x:${sid}:up`;
 const down = `ucli:x:${sid}:down`;
 let a: Client;
 let b: Client;
+let tokenA = "";
+
+// The shared relay needs a signed-in machine on both ends (user, 2026-12-05); wrangler dev runs with DEV_AUTH:1.
+async function signedIn(email: string): Promise<string> {
+  const post = (p: string, body: unknown) => fetch(`${BASE}${p}`, { method: "POST", body: JSON.stringify(body) });
+  const start = (await (await post("/v1/auth/start", { email, machine: "contract-test" })).json()) as any;
+  await fetch(`${BASE}/v1/auth/dev?n=${start.nonce}&email=${encodeURIComponent(email)}`);
+  return ((await (await post("/v1/auth/poll", start)).json()) as any).token;
+}
 
 beforeAll(async () => {
-  a = await Client.open(sid);
-  b = await Client.open(sid);
+  tokenA = await signedIn(`host-${sid}@example.org`);
+  a = await Client.open(sid, tokenA);
+  b = await Client.open(sid, await signedIn(`viewer-${sid}@example.org`));
 });
 afterAll(() => {
   a?.close();
@@ -225,4 +236,26 @@ describe(`session ${sid} on ${BASE}`, () => {
     },
     20_000
   );
+});
+
+describe("the shared relay needs sign-in (user, 2026-12-05)", () => {
+  test("a session socket without a signed-in machine is refused with a readable reason", async () => {
+    const r = await fetch(`${BASE}/v1/s/${sid}`, { headers: { upgrade: "websocket" } });
+    expect(r.status).toBe(401);
+    expect(((await r.json()) as any).error).toContain("cfucli login");
+    const bad = await fetch(`${BASE}/v1/s/${sid}`, { headers: { upgrade: "websocket", authorization: "Bearer nope" } });
+    expect(bad.status).toBe(401);
+  });
+
+  test("session traffic is charged to the person who sent it", async () => {
+    const usage = async () => (await (await fetch(`${BASE}/v1/relay/usage`, { headers: { authorization: `Bearer ${tokenA}` } })).json()) as any;
+    const before = (await usage()).usedBytes;
+    const s2 = String(100_000_000 + Math.floor(Math.random() * 899_999_999));
+    const c = await Client.open(s2, tokenA);
+    const payload = Buffer.alloc(200_000, 7).toString("base64");
+    for (let i = 0; i < 3; i++) await c.call("append", { stream: `ucli:x:${s2}:up`, payload, maxLen: 100 });
+    c.close(); // the uncharged rest goes out when the socket leaves
+    await Bun.sleep(1000);
+    expect((await usage()).usedBytes).toBeGreaterThanOrEqual(before + 600_000);
+  });
 });

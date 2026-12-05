@@ -23,10 +23,14 @@ import type { Env } from "./util";
 type Id = { ms: number; seq: number };
 type Entry = Id & { payload: string; at: number }; // at: when it arrived, for the spill decision
 type Wait = { r: number; from: string; count: number };
-type Attachment = { sid: string; waits: Record<string, Wait>; beats: Record<string, string> };
+// userId: the signed-in person this socket is metered to ("" when an own relay's key admitted it: unmetered).
+// bytes/msgs: traffic not yet charged; a connect counts as 20 messages, one billed request.
+type Attachment = { sid: string; waits: Record<string, Wait>; beats: Record<string, string>; userId: string; bytes: number; msgs: number };
 type Rec = { id: string; payload: string };
 
 const BEAT = "beat";
+const CHARGE_EVERY_MSGS = 200, CHARGE_EVERY_BYTES = 1024 * 1024; // how often traffic is charged to the person
+const CLOSE_QUOTA = 4003; // the same close code the relay uses when an allowance is used up
 const SPILL_AFTER_MS = 5_000; // how long after an append the spill check runs
 const SPILL_AGE_MS = 4_000; // entries at least this old at that point go to storage
 const EXPIRE_AFTER_MS = 10 * 60_000; // after the last socket leaves
@@ -78,7 +82,8 @@ export class SessionDO extends DurableObject<Env> {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({ sid, waits: {}, beats: {} } satisfies Attachment);
+    const userId = request.headers.get("x-cfucli-user") ?? "";
+    server.serializeAttachment({ sid, waits: {}, beats: {}, userId, bytes: 0, msgs: 20 } satisfies Attachment);
     // Someone is here again, so the session is not abandoned.
     this.bill("alarmop");
     await this.ctx.storage.deleteAlarm();
@@ -99,6 +104,7 @@ export class SessionDO extends DurableObject<Env> {
   }
 
   private async leave(ws: WebSocket): Promise<void> {
+    await this.charge(ws);
     // A heartbeat that lived only in this socket's attachment would vanish with it, and the other
     // side would then see a stale beat until the next one. Persist it: one row per departure.
     const att = this.att(ws);
@@ -141,11 +147,44 @@ export class SessionDO extends DurableObject<Env> {
       return;
     }
     const r = req?.r ?? null;
+    const a = this.att(ws);
+    a.msgs += 1;
+    if (req?.op === "append" && typeof req.payload === "string") a.bytes += Math.floor((req.payload.length * 3) / 4);
+    ws.serializeAttachment(a);
     try {
       const result = this.handle(ws, req);
       if (result !== null) ws.send(JSON.stringify({ r, ok: true, ...result }));
     } catch (e) {
       ws.send(JSON.stringify({ r, ok: false, error: (e as Error).message }));
+    }
+    if (a.msgs >= CHARGE_EVERY_MSGS || a.bytes >= CHARGE_EVERY_BYTES) await this.charge(ws);
+  }
+
+  /** Sends this socket's uncharged traffic to its person's relay account (the user decided on
+   *  2026-12-05 that session traffic counts like any other relay traffic). When the account says
+   *  stop, that person's sockets here close with the reason. An own relay's key meters nobody. */
+  private async charge(ws: WebSocket): Promise<void> {
+    const a = this.att(ws);
+    if (!a.userId || (a.bytes === 0 && a.msgs === 0)) return;
+    const body = { userId: a.userId, bytes: a.bytes, units: a.msgs / 20 };
+    a.bytes = 0;
+    a.msgs = 0;
+    try {
+      ws.serializeAttachment(a);
+    } catch {
+      // closed already; the count still goes out below
+    }
+    const r = await this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName("singleton"))
+      .fetch("https://directory/internal/relay/account", { method: "POST", body: JSON.stringify(body) });
+    const { stop } = (await r.json()) as { stop: string | null };
+    if (!stop) return;
+    for (const w of this.ctx.getWebSockets()) {
+      if (this.att(w).userId !== a.userId) continue;
+      try {
+        w.close(CLOSE_QUOTA, stop.slice(0, 120));
+      } catch {
+        // already closed
+      }
     }
   }
 
@@ -471,7 +510,7 @@ export class SessionDO extends DurableObject<Env> {
 
   private att(ws: WebSocket): Attachment {
     const a = (ws.deserializeAttachment() ?? {}) as Partial<Attachment>;
-    return { sid: a.sid ?? "", waits: a.waits ?? {}, beats: a.beats ?? {} };
+    return { sid: a.sid ?? "", waits: a.waits ?? {}, beats: a.beats ?? {}, userId: a.userId ?? "", bytes: a.bytes ?? 0, msgs: a.msgs ?? 0 };
   }
 }
 
