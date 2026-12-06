@@ -16,7 +16,7 @@ import type { Env } from "./util";
 
 type Att = { userId: string; side: string | null; bytes: number; msgs: number };
 
-const FLUSH_BYTES = 64 * 1024 * 1024;
+const FLUSH_BYTES = 8 * 1024 * 1024; // small against the day's pool, so a heavy person is stopped within one flush
 const CLOSE_QUOTA = 4003;
 const enc = new TextEncoder();
 

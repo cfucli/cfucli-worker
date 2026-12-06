@@ -54,7 +54,7 @@ export default {
     return json({ error: "not found" }, 404);
   },
 
-  // Daily: the month quota follows the number of people active this month.
+  // Daily: the registered-user snapshot of the daily relay budget.
   async scheduled(_c: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(directory(env).fetch("https://directory/internal/relay/recompute", { method: "POST" }));
   },

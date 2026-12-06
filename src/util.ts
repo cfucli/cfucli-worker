@@ -10,8 +10,8 @@ export interface Env {
   RELAY_KEY?: string; // a secret, set only on someone's own copy (cfucli relay own)
   RELAY_DAILY_UNITS?: string;
   RELAY_MONTHLY_BYTES?: string;
-  RELAY_FLOOR_BYTES?: string;
-  RELAY_CEILING_BYTES?: string;
+  RELAY_MIN_USERS?: string;
+  RELAY_USER_STEP?: string;
 }
 
 export const CORS = {
