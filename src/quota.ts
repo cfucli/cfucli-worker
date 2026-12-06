@@ -1,116 +1,109 @@
 import { json, type Env } from "./util";
 import type { DirectoryDO } from "./directory";
+import { BUSY_AT, dailyPool, dailyShare, refusal, sharingUsers } from "./share";
 
 /**
- * Relay quotas, kept by the directory (prp/000M02-relay-quota-design.md in the cfucli workspace).
+ * Relay quota as a daily budget (prp 000Y in the cfucli workspace; it replaces the month quota of 000M02).
  *
- * Cloudflare bills a Durable Object per request: a WebSocket connect is one, and every twenty
- * INCOMING messages are one more; what goes out is free. On the free plan the limit is per UTC day
- * and, once crossed, fails for everyone. So the relay is budgeted in those request units, and the
- * person sees bytes.
+ * Nobody has a monthly quota. The monthly budget over thirty days is the day's pool; the pool is split into one
+ * share per registered person (the 30-day average of registered users, rounded up to the next hundred, at least
+ * 200), whether they use the relay or not. A person within their share always relays. Past it they may still
+ * relay (a permitted overuse) while the day's pool has room: refused once the pool is 80 percent used (then only
+ * people within their share go on) and for everyone once it is used up. Everything resets at 00:00 UTC, the
+ * moment the Cloudflare free plan's own daily limits reset.
  *
- * Fairness, in the user's words: people who did not cross their limit should not suffer. A month
- * quota is the month budget shared among the people active this month; and when a day runs short,
- * only those above their fair share of that day are turned away, never everyone.
+ * Cloudflare bills a Durable Object per request (a connect, and every twenty incoming messages); the day's
+ * capacity in those units stays as the second guard beside the bytes budget.
  *
- * Session traffic counts too (user, 2026-12-05). The directory and sign-in are never counted or refused.
+ * Session traffic counts too. The directory and sign-in are never counted or refused. An own relay's key is
+ * not metered at all (the Worker never names a user for it).
  */
 
-const GiB = 1024 ** 3;
 const DAY_MS = 86_400_000;
-const BUSY_AT = 0.8; // share of the day's units after which only the light users may relay
+const GiB = 1024 ** 3;
 
 export type Usage = {
-  month: string; usedBytes: number; quotaBytes: number; leftBytes: number; resetAt: string;
+  period: "day"; day: string;
+  /** Bytes this person relayed today; their share of today; what is left of the share; the next reset. */
+  usedBytes: number; quotaBytes: number; leftBytes: number; resetAt: string;
+  poolBytes: number; poolUsedBytes: number; users: number; over: boolean;
   todayUnits: number; dailyUnits: number; dayUsedUnits: number; busy: boolean; refused: string | null;
+  /** For clients up to 0.6.0, which read "month" as text. */
+  month: string;
 };
 
 export function settings(env: Env) {
   const n = (v: string | undefined, d: number) => (v !== undefined && v !== "" && Number.isFinite(Number(v)) ? Number(v) : d);
-  const dailyUnits = n(env.RELAY_DAILY_UNITS, 60_000);
   return {
     enabled: (env.RELAY_ENABLED ?? "1") !== "0",
-    dailyUnits,
-    // Half of what the daily units could carry at 1 MiB messages, over thirty days.
-    monthlyBytes: n(env.RELAY_MONTHLY_BYTES, Math.floor(30 * dailyUnits * 20 * 1024 * 1024 * 0.5)),
-    floorBytes: n(env.RELAY_FLOOR_BYTES, 2 * GiB),
-    ceilingBytes: n(env.RELAY_CEILING_BYTES, 200 * GiB),
+    dailyUnits: n(env.RELAY_DAILY_UNITS, 60_000),
+    monthlyBytes: n(env.RELAY_MONTHLY_BYTES, 200 * GiB),
+    minUsers: n(env.RELAY_MIN_USERS, 200),
+    userStep: n(env.RELAY_USER_STEP, 100),
   };
 }
 
-export const monthOf = (t: number) => new Date(t).toISOString().slice(0, 7);
 export const dayOf = (t: number) => new Date(t).toISOString().slice(0, 10);
-
-export function nextMonthStart(t: number): number {
-  const d = new Date(t);
-  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
-}
+export const nextDayStart = (t: number) => Math.floor(t / DAY_MS) * DAY_MS + DAY_MS;
 
 export function initQuotaTables(sql: SqlStorage): void {
   sql.exec(`
-    CREATE TABLE IF NOT EXISTS relay_month (user_id TEXT NOT NULL, month TEXT NOT NULL, bytes INTEGER NOT NULL,
-      units REAL NOT NULL, PRIMARY KEY (user_id, month));
     CREATE TABLE IF NOT EXISTS relay_day (user_id TEXT NOT NULL, day TEXT NOT NULL, units REAL NOT NULL,
       PRIMARY KEY (user_id, day));
     CREATE TABLE IF NOT EXISTS relay_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS relay_override (user_id TEXT PRIMARY KEY, quota_bytes INTEGER NOT NULL, note TEXT);
   `);
+  try {
+    sql.exec("ALTER TABLE relay_day ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0");
+  } catch {
+    // already there
+  }
 }
 
-/** The month quota for everyone: budget / active people, within floor and ceiling. Run daily by the cron. */
-export function recompute(d: DirectoryDO, now = Date.now()): { mau: number; quotaBytes: number } {
-  const s = settings(d.vars);
-  const d0 = new Date(now);
-  const monthStart = Date.UTC(d0.getUTCFullYear(), d0.getUTCMonth(), 1);
-  const lastMonthStart = Date.UTC(d0.getUTCFullYear(), d0.getUTCMonth() - 1, 1);
-  const seen = Number(d.one("SELECT COUNT(DISTINCT user_id) AS n FROM machines WHERE last_seen >= ?", monthStart)?.n ?? 0);
-  // Early in a month few have come back yet; last month's count is the better projection until passed.
-  const lastMau = Number(state(d, `mau:${monthOf(lastMonthStart)}`) ?? 0);
-  const mau = Math.max(1, seen, lastMau);
-  const quotaBytes = Math.round(Math.min(s.ceilingBytes, Math.max(s.floorBytes, s.monthlyBytes / mau)));
-  setState(d, `mau:${monthOf(now)}`, String(Math.max(seen, Number(state(d, `mau:${monthOf(now)}`) ?? 0))));
-  setState(d, "quota", JSON.stringify({ month: monthOf(now), mau, quotaBytes, at: now }));
+/** Daily housekeeping (cron): today's registered count into the snapshots, old days dropped. */
+export function recompute(d: DirectoryDO, now = Date.now()): { users: number } {
+  const users = sharedBy(d, now);
   d.sql.exec("DELETE FROM relay_day WHERE day < ?", dayOf(now - 2 * DAY_MS));
-  return { mau, quotaBytes };
+  d.sql.exec("DELETE FROM relay_state WHERE key LIKE 'users:%' AND key < ?", `users:${dayOf(now - 31 * DAY_MS)}`);
+  return { users };
 }
 
-function quotaFor(d: DirectoryDO, userId: string, now: number): number {
-  const o = d.one("SELECT quota_bytes FROM relay_override WHERE user_id = ?", userId);
-  if (o) return Number(o.quota_bytes);
-  const q = JSON.parse(state(d, "quota") ?? "null") as { month: string; quotaBytes: number; at: number } | null;
-  if (!q || q.month !== monthOf(now) || now - q.at > DAY_MS + 3_600_000) return recompute(d, now).quotaBytes;
-  return q.quotaBytes;
+/** N: the people the budget is shared among. Today's registered count is kept as a snapshot; the average runs over the last 30 days. */
+function sharedBy(d: DirectoryDO, now: number): number {
+  const s = settings(d.vars);
+  const registered = Number(d.one("SELECT COUNT(*) AS n FROM users")?.n ?? 0);
+  setState(d, `users:${dayOf(now)}`, String(registered));
+  const from = `users:${dayOf(now - 29 * DAY_MS)}`, to = `users:${dayOf(now)}`;
+  const row = d.one("SELECT AVG(CAST(value AS REAL)) AS a FROM relay_state WHERE key >= ? AND key <= ? AND key LIKE 'users:%'", from, to);
+  return sharingUsers(Number(row?.a ?? registered), s.minUsers, s.userStep);
 }
 
-/** Where this person stands, and the reason they would be refused now (null when they may relay). */
+/** Where this person stands today, and the reason they would be refused now (null when they may relay). */
 export function usage(d: DirectoryDO, userId: string, now = Date.now()): Usage {
   const s = settings(d.vars);
-  const month = monthOf(now), day = dayOf(now);
-  const usedBytes = Number(d.one("SELECT bytes FROM relay_month WHERE user_id = ? AND month = ?", userId, month)?.bytes ?? 0);
-  const todayUnits = Number(d.one("SELECT units FROM relay_day WHERE user_id = ? AND day = ?", userId, day)?.units ?? 0);
-  const dayRow = d.one("SELECT COALESCE(SUM(units), 0) AS u, COUNT(*) AS n FROM relay_day WHERE day = ?", day);
-  const dayUsedUnits = Number(dayRow?.u ?? 0);
-  // One seat is always kept for someone who has not relayed today yet (the asker, or the next person),
-  // so a lone heavy user cannot take the last fifth of a busy day from everyone who comes later.
-  const relayersToday = Number(dayRow?.n ?? 0) + 1;
-  const quotaBytes = quotaFor(d, userId, now);
-  const resetAt = new Date(nextMonthStart(now)).toISOString();
-  const resetDay = resetAt.slice(0, 10);
-  const busy = dayUsedUnits >= BUSY_AT * s.dailyUnits;
-  let refused: string | null = null;
-  if (!s.enabled) refused = "the cfucli relay is switched off for now";
-  else if (usedBytes >= quotaBytes) refused = `your relay quota for ${month} is used up (${fmt(usedBytes)} of ${fmt(quotaBytes)}; it resets on ${resetDay})`;
-  else if (dayUsedUnits >= s.dailyUnits) refused = "the cfucli relay has used all of today's capacity (it frees at 00:00 UTC)";
-  else if (busy && todayUnits >= s.dailyUnits / relayersToday) refused = "the cfucli relay is busy today and you have used more than your share of today (it frees at 00:00 UTC)";
-  return { month, usedBytes, quotaBytes, leftBytes: Math.max(0, quotaBytes - usedBytes), resetAt, todayUnits, dailyUnits: s.dailyUnits, dayUsedUnits, busy, refused };
+  const day = dayOf(now);
+  const users = sharedBy(d, now);
+  const poolBytes = dailyPool(s.monthlyBytes), shareBytes = dailyShare(s.monthlyBytes, users);
+  const mine = d.one("SELECT bytes, units FROM relay_day WHERE user_id = ? AND day = ?", userId, day);
+  const usedBytes = Number(mine?.bytes ?? 0), todayUnits = Number(mine?.units ?? 0);
+  const all = d.one("SELECT COALESCE(SUM(bytes), 0) AS b, COALESCE(SUM(units), 0) AS u FROM relay_day WHERE day = ?", day);
+  const poolUsedBytes = Number(all?.b ?? 0), dayUsedUnits = Number(all?.u ?? 0);
+  const over = usedBytes >= shareBytes;
+  const why = refusal({ enabled: s.enabled, poolBytes, poolUsedBytes, shareBytes, usedBytes, dailyUnits: s.dailyUnits, dayUsedUnits });
+  const busy = poolUsedBytes >= BUSY_AT * poolBytes || dayUsedUnits >= BUSY_AT * s.dailyUnits;
+  const resetAt = new Date(nextDayStart(now)).toISOString();
+  const refused = why === "off" ? "the cfucli relay is switched off for now"
+    : why === "used-up" ? "the cfucli relay has used all of today's capacity (it frees at 00:00 UTC)"
+    : why === "busy-over-share" ? `you have used your share of today (${fmt(usedBytes)} of ${fmt(shareBytes)}) and the relay is busy; it frees at 00:00 UTC` : null;
+  return {
+    period: "day", day, usedBytes, quotaBytes: shareBytes, leftBytes: Math.max(0, shareBytes - usedBytes), resetAt,
+    poolBytes, poolUsedBytes, users, over, todayUnits, dailyUnits: s.dailyUnits, dayUsedUnits, busy, refused, month: day,
+  };
 }
 
-/** Adds what a relay socket carried for one person; answers whether it must stop. */
+/** Adds what a relay socket carried for one person today; answers whether it must stop. */
 export function account(d: DirectoryDO, userId: string, bytes: number, units: number, now = Date.now()): { stop: string | null } {
-  d.sql.exec(`INSERT INTO relay_month (user_id, month, bytes, units) VALUES (?, ?, ?, ?)
-    ON CONFLICT (user_id, month) DO UPDATE SET bytes = bytes + excluded.bytes, units = units + excluded.units`, userId, monthOf(now), bytes, units);
-  d.sql.exec(`INSERT INTO relay_day (user_id, day, units) VALUES (?, ?, ?)
-    ON CONFLICT (user_id, day) DO UPDATE SET units = units + excluded.units`, userId, dayOf(now), units);
+  d.sql.exec(`INSERT INTO relay_day (user_id, day, units, bytes) VALUES (?, ?, ?, ?)
+    ON CONFLICT (user_id, day) DO UPDATE SET units = units + excluded.units, bytes = bytes + excluded.bytes`, userId, dayOf(now), units, bytes);
   return { stop: usage(d, userId, now).refused };
 }
 
@@ -130,10 +123,6 @@ export async function quotaRoute(d: DirectoryDO, request: Request, path: string)
   }
   if (path === "/internal/relay/recompute") return json(recompute(d));
   return json({ error: "not found" }, 404);
-}
-
-function state(d: DirectoryDO, key: string): string | undefined {
-  return d.one("SELECT value FROM relay_state WHERE key = ?", key)?.value as string | undefined;
 }
 
 function setState(d: DirectoryDO, key: string, value: string): void {

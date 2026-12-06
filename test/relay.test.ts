@@ -1,6 +1,6 @@
-﻿// Proves the relay quota contract (cfucli prp/000M02-relay-quota-design.md) against a running
-// wrangler dev with DEV_AUTH:1 and a tiny quota:
-//   --var DEV_AUTH:1 --var RELAY_MONTHLY_BYTES:1 --var RELAY_FLOOR_BYTES:300000 --var RELAY_CEILING_BYTES:300000
+﻿// Proves the relay quota contract (cfucli prp/000Y, the daily relay budget) against a running
+// wrangler dev with DEV_AUTH:1 and a tiny daily budget (pool 3,000,000 a day, 1000 people, a 3000 byte share, busy from 2.4 MB):
+//   --var DEV_AUTH:1 --var RELAY_MONTHLY_BYTES:90000000 --var RELAY_MIN_USERS:1000 --var RELAY_USER_STEP:1000
 // Run:  bun test test/relay.test.ts
 import { expect, test } from "bun:test";
 
@@ -46,14 +46,18 @@ test("anonymous is refused before the upgrade, with the reason readable", async 
   expect((await fetch(`${BASE}/v1/relay/usage`)).status).toBe(401);
 });
 
-test("pairs two sides, relays both ways, meters each sender, then refuses once the month is used", async () => {
+test("pairs two sides, relays both ways, lets a person past their share while the day has room, then stops them once the day is busy", async () => {
   const a = await signedIn(`relay-a-${hex(3)}@example.com`);
   const b = await signedIn(`relay-b-${hex(3)}@example.com`);
   const before = await usage(a);
-  expect(before.quotaBytes).toBe(300000);
+  expect(before.period).toBe("day");
+  expect(before.users).toBe(1000);
+  expect(before.poolBytes).toBe(3_000_000);
+  expect(before.quotaBytes).toBe(3000); // the share: pool / users
   expect(before.usedBytes).toBe(0);
+  expect(before.leftBytes).toBe(3000);
   expect(before.refused).toBeNull();
-  expect(before.resetAt).toMatch(/^\d{4}-\d{2}-01T00:00:00/);
+  expect(before.resetAt).toMatch(/T00:00:00/); // the next 00:00 UTC, never a month
 
   const t = hex(32);
   const x = await open(a, t), y = await open(b, t);
@@ -62,24 +66,42 @@ test("pairs two sides, relays both ways, meters each sender, then refuses once t
   await until(() => text(x.got) === "ok\n" && text(y.got) === "ok\n");
 
   const blob = crypto.getRandomValues(new Uint8Array(65536));
-  for (let i = 0; i < 6; i++) x.ws.send(blob); // 384 KiB from a: over a's 300 KB
+  for (let i = 0; i < 6; i++) x.ws.send(blob); // 384 KiB from a: far past a's 3000 byte share, well inside the 3 MB pool
   y.ws.send(new TextEncoder().encode("back"));
   await until(() => y.got.slice(1).reduce((n, m) => n + m.length, 0) === 6 * 65536 && text(x.got.slice(1)) === "back");
-
-  x.ws.close();
-  await y.closed;
-  await until(() => true);
+  x.ws.close(); // bytes are counted when a socket closes (or every 8 MiB)
+  await Promise.all([x.closed, y.closed]);
   await Bun.sleep(200);
+  const over = await usage(a);
+  expect(over.usedBytes).toBeGreaterThan(6 * 65536);
+  expect(over.over).toBe(true);
+  expect(over.leftBytes).toBe(0);
+  expect(over.refused).toBeNull(); // permitted overuse: the day has room
+
+  // Push the day past 80 percent of the pool: the heavy person is stopped, nobody else is.
+  const c = await signedIn(`relay-d-${hex(3)}@example.com`);
+  for (let i = 0; i < 12 && !(await usage(a)).refused; i++) {
+    const t2 = hex(32);
+    const p = await open(a, t2), q = await open(c, t2);
+    for (const e of [p, q]) e.ws.send(new TextEncoder().encode(`please relay ${t2} for side ${hex(8)}\n`));
+    await until(() => text(p.got) === "ok\n" && text(q.got) === "ok\n");
+    for (let k = 0; k < 8; k++) p.ws.send(blob);
+    await until(() => q.got.slice(1).reduce((n, m) => n + m.length, 0) === 8 * 65536);
+    p.ws.close();
+    await q.closed;
+    await Bun.sleep(150);
+  }
   const ua = await usage(a), ub = await usage(b);
-  expect(ua.usedBytes).toBeGreaterThan(6 * 65536);
+  expect(ua.refused).toContain("busy");
+  expect(ua.refused).toContain("00:00 UTC");
   expect(ub.usedBytes).toBeLessThan(1000); // b sent only its handshake and "back"
-  expect(ua.refused).toContain("used up");
-  expect(ua.refused).toContain(ua.resetAt.slice(0, 10));
-  expect(ub.refused).toBeNull();
+  expect(ub.refused).toBeNull(); // a light user is still served while the day is busy
 
   const r = await fetch(`${BASE}/v1/relay?t=${hex(16)}`, { headers: { upgrade: "websocket", authorization: `Bearer ${a}` } });
   expect(r.status).toBe(429);
-  expect(((await r.json()) as any).error).toContain("used up");
+  expect(((await r.json()) as any).error).toContain("busy");
+  const r2 = await fetch(`${BASE}/v1/relay?t=${hex(16)}`, { headers: { upgrade: "websocket", authorization: `Bearer ${b}` } });
+  expect(r2.status).not.toBe(429);
 });
 
 test("a bad handshake and a third socket are turned away", async () => {
