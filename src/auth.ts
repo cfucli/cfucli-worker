@@ -56,7 +56,7 @@ function go(d: DirectoryDO, url: URL): Response {
     client_id: d.vars.GOOGLE_CLIENT_ID ?? "",
     redirect_uri: `${url.origin}/v1/auth/callback`,
     response_type: "code",
-    scope: "openid email",
+    scope: "openid email profile",
     state: p.nonce as string,
     prompt: "select_account",
   });
@@ -66,7 +66,7 @@ function go(d: DirectoryDO, url: URL): Response {
     `<p>This signs in cfucli on the computer named <b>${esc(p.machine as string)}</b> (started ${started} UTC).</p>
      <p>Only continue if you started this yourself, on your own computer, just now. The people who make cfucli will never ask you to do this for them.</p>
      <p><a class="btn" href="https://accounts.google.com/o/oauth2/v2/auth?${q}">Continue with Google</a></p>
-     <p class="small">cfucli receives your email address and nothing else from Google.</p>`);
+     <p class="small">cfucli receives your email address and the web address of your profile picture, and nothing else from Google.</p>`);
 }
 
 async function callback(d: DirectoryDO, url: URL): Promise<Response> {
@@ -98,7 +98,7 @@ async function callback(d: DirectoryDO, url: URL): Promise<Response> {
   const claims = r.ok ? decodeJwt(tok.id_token) : null;
   if (!claims?.sub || !claims.email) return refuse(d, p.nonce as string, tok.error ?? "Google returned no account");
   if (claims.email_verified === false) return refuse(d, p.nonce as string, "that Google account's email is not verified");
-  const result = await finish(d, p, claims.sub, claims.email.toLowerCase());
+  const result = await finish(d, p, claims.sub, claims.email.toLowerCase(), claims.picture ?? null);
   return page("Signed in", `<p>cfucli on <b>${esc(p.machine as string)}</b> is signed in as <b>${esc(result.email)}</b>.</p><p>You can close this tab.</p>`);
 }
 
@@ -112,22 +112,24 @@ async function dev(d: DirectoryDO, url: URL): Promise<Response> {
   }
   const email = (url.searchParams.get("email") ?? "").toLowerCase();
   if (!p || !email) return json({ error: "no pending sign-in, or no email" }, 400);
-  return json(await finish(d, p, `dev:${email}`, email));
+  return json(await finish(d, p, `dev:${email}`, email, null));
 }
 
-async function finish(d: DirectoryDO, p: Record<string, SqlStorageValue>, sub: string, email: string) {
+async function finish(d: DirectoryDO, p: Record<string, SqlStorageValue>, sub: string, email: string, picture: string | null) {
   const now = Date.now();
   let user = d.one("SELECT id FROM users WHERE sub = ?", sub);
-  if (user) d.sql.exec("UPDATE users SET email = ?, last_signin = ? WHERE id = ?", email, now, user.id);
+  // Only an https Google picture address is kept; it is shown to the person themselves and to their groups.
+  const pic = picture && /^https:\/\/[a-z0-9.-]+\.googleusercontent\.com\//i.test(picture) ? picture.slice(0, 500) : null;
+  if (user) d.sql.exec("UPDATE users SET email = ?, last_signin = ?, picture = ? WHERE id = ?", email, now, pic, user.id);
   else {
     user = { id: randomId() };
-    d.sql.exec("INSERT INTO users (id, sub, email, created, last_signin) VALUES (?, ?, ?, ?, ?)", user.id, sub, email, now, now);
+    d.sql.exec("INSERT INTO users (id, sub, email, created, last_signin, picture) VALUES (?, ?, ?, ?, ?, ?)", user.id, sub, email, now, now, pic);
   }
   const token = randomId(32);
   const machineId = randomId();
   d.sql.exec("INSERT INTO machines (id, user_id, name, token_hash, created, last_seen) VALUES (?, ?, ?, ?, ?, ?)",
     machineId, user.id, p.machine, await sha256(token), now, now);
-  const result = { token, userId: user.id as string, email, machineId, machine: p.machine as string };
+  const result = { token, userId: user.id as string, email, machineId, machine: p.machine as string, picture: pic };
   d.sql.exec("UPDATE auth SET state = 'done', result = ? WHERE nonce = ?", JSON.stringify(result), p.nonce);
   return result;
 }
@@ -150,7 +152,7 @@ async function poll(d: DirectoryDO, request: Request): Promise<Response> {
   return json(result, p.state === "done" ? 200 : 403);
 }
 
-function decodeJwt(t?: string): { sub?: string; email?: string; email_verified?: boolean } | null {
+function decodeJwt(t?: string): { sub?: string; email?: string; email_verified?: boolean; picture?: string } | null {
   const part = t?.split(".")[1];
   if (!part) return null;
   try {

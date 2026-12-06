@@ -55,6 +55,11 @@ export class DirectoryDO extends DurableObject<Env> {
         // already there
       }
     }
+    try {
+      this.sql.exec("ALTER TABLE users ADD COLUMN picture TEXT");
+    } catch {
+      // already there
+    }
     initQuotaTables(this.sql);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
